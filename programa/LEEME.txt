@@ -1,0 +1,14 @@
+CIERRE DE CAJA (Japain SAN)
+===========================
+
+Abrir:              acceso directo del escritorio, o ABRIR_CIERRE_CAJA.bat
+Datos del negocio:  CONFIGURAR.bat          (se guardan en config.py)
+Telegram:           CONFIGURAR_TELEGRAM.bat
+Actualizar:         automatico al abrir, o ACTUALIZAR.bat
+Volver a la version anterior: REVERTIR_ACTUALIZACION.bat
+Rehacer PDF:        REGENERAR_PDFS.bat  (--todos o una fecha AAAAMMDD)
+
+config.py tiene los datos del negocio (token de Telegram, correo, rutas).
+No lo compartas ni lo subas a internet. El actualizador nunca lo modifica.
+
+Mas informacion: https://github.com/camarena18-prog/cierre-caja-san
