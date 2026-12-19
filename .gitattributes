@@ -1,0 +1,3 @@
+*.bat -text
+*.ps1 -text
+*.py text eol=lf

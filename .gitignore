@@ -1,0 +1,12 @@
+# Datos de cada negocio: NUNCA en GitHub
+config.py
+config-*.py
+*.bak
+python32.txt
+_respaldos/
+*.json
+*.pdf
+*.jrn
+*.xml
+*.csv
+__pycache__/
