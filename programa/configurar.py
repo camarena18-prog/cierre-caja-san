@@ -188,10 +188,33 @@ def asistente():
 
     # 8. Contadores
     imp_cont = list(v.get('IMPRESORAS_CONTADOR', []))
+    if 'IMPRESORAS_CONTADOR' not in v and not nuevo:
+        # config.py viejo (Viva): las impresoras vienen de los valores heredados
+        try:
+            import ajustes
+            imp_cont = [dict(x) for x in ajustes.IMPRESORAS_CONTADOR]
+        except Exception:
+            pass
     if imp_cont:
-        print(f'\nHay {len(imp_cont)} copiadora(s) con contador: ' +
-              ', '.join(x.get('nombre', '?') for x in imp_cont))
-        if not si('¿Dejarlas así?'):
+        print(f'\nHay {len(imp_cont)} copiadora(s) con contador:')
+        for x in imp_cont:
+            print(f"   - {x.get('nombre', '?')}  ({x.get('ip') or 'sin IP'})")
+        op = elegir('¿Qué hacer?', ['Dejarlas así',
+                                    'Cambiar la IP de alguna (conserva su historial)',
+                                    'Darlas de alta otra vez'], 1)
+        if op == 1:
+            import ipaddress
+            i = elegir('¿Cuál?', [f"{x.get('nombre', '?')} ({x.get('ip') or 'sin IP'})"
+                                  for x in imp_cont], 1)
+            while True:
+                ip = preguntar('   IP nueva', imp_cont[i].get('ip', ''))
+                try:
+                    ipaddress.IPv4Address(ip)
+                    break
+                except ValueError:
+                    print('   IP no válida, ej. 192.168.1.120')
+            imp_cont[i] = dict(imp_cont[i], ip=ip)
+        elif op == 2:
             imp_cont = []
     if not imp_cont and si('\n¿Llevar el contador de alguna copiadora/impresora de red?', False):
         n = 1

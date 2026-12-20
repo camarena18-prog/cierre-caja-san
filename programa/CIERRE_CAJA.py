@@ -121,6 +121,24 @@ def ruta_pdf(turno_clave: str, fecha: date) -> str:
 
 # ── Cargar datos del JRN ──────────────────────────────────────────────────────
 
+def _desglose_tarjetas(formas_pago) -> dict:
+    """{'TARJETA DEBITO': 110.0, 'TARJETA CREDITO': 35.0} si el corte Z separa
+    las tarjetas por tipo; {} si solo trae 'TARJETA' (como Viva)."""
+    tarjetas = [(n, v) for n, v in (formas_pago or []) if str(n).startswith('TARJETA')]
+    if not tarjetas or all(n == 'TARJETA' for n, _ in tarjetas):
+        return {}
+    d = {}
+    for n, v in tarjetas:
+        d[n] = round(d.get(n, 0.0) + (v or 0.0), 2)
+    return d
+
+
+def nombre_tarjeta(n: str) -> str:
+    """'TARJETA DEBITO' → 'Débito', 'TARJETA CREDITO' → 'Crédito'."""
+    t = str(n).upper().replace('TARJETA', '').strip()
+    return {'DEBITO': 'Débito', 'CREDITO': 'Crédito', '': 'Tarjeta'}.get(t, t.title())
+
+
 def _hora_24(hora: str) -> str:
     """'08:12:37pm' → '20:12:37'.  SAN escribe la hora del corte Z con am/pm;
     antes se cortaba a 8 caracteres y se perdía el 'pm'."""
@@ -178,6 +196,7 @@ def cargar_datos_jrn(fecha: date) -> list[dict]:
                 'tarjeta_san':        tdc if tdc is not None else 0.0,
                 'transferencia_san':  tra if tra is not None else 0.0,
                 'depositos_realizar': dep,
+                'tarjetas_desglose':  _desglose_tarjetas(cz.get('formas_pago', [])),
             })
         return resultado
     except Exception as e:
@@ -233,6 +252,8 @@ class AppCierreCaja(tk.Tk):
         self._cb_recibe_de  = None    # referencia al Combobox recibe_de
         self._cb_entrega_a  = None    # referencia al Combobox entrega_a
         self.cajeras_jrn = []         # nombres detectados en el JRN del día
+        self._tarjetas_desglose = {}  # débito/crédito del corte Z (si el negocio los separa)
+        self._ip_impresora = {}       # campo → IP actual de cada impresora con contador
         self._cajera_confirmada = False        # True una vez que el diálogo de cajera fue confirmado
         self._dialogo_cajera_abierto = False   # True mientras el diálogo está en pantalla (evita duplicados)
         self._faltantes_confirmados = False    # True cuando la cajera confirmó explícitamente faltantes del día
@@ -676,6 +697,11 @@ class AppCierreCaja(tk.Tk):
                       style='Readonly.TEntry', state='readonly').grid(
                 row=4+i, column=1, sticky='w', pady=2)
             var.trace_add('write', lambda *_: self._recalcular())
+            if clave == 'tarjeta_san':
+                self._lbl_tdc_desglose = ttk.Label(f, text='', foreground='#1e5aa0',
+                                                   font=('Segoe UI', 8))
+                self._lbl_tdc_desglose.grid(row=4+i, column=2, columnspan=2,
+                                            sticky='w', padx=(12, 0))
 
         self._lbl_san_estado = ttk.Label(f, text='⏳ Leyendo archivos JRN...',
                                          foreground='gray')
@@ -707,13 +733,22 @@ class AppCierreCaja(tk.Tk):
             self._vars[var_key] = v_imp
             ttk.Entry(f, textvariable=v_imp, width=14).grid(
                 row=row, column=1, sticky='w', pady=2)
-            if ip:
-                ttk.Button(f, text='🖨 Leer auto',
-                           command=lambda k=var_key, _ip=ip: self._leer_contador_snmp(k, _ip)).grid(
-                    row=row, column=2, sticky='w', padx=(10, 0))
-                ttk.Label(f, text=f'({ip})',
-                          foreground='gray', font=('Segoe UI', 7)).grid(
-                    row=row, column=3, sticky='w', padx=(4, 0))
+            # La IP se lee al momento del clic (se puede cambiar con ✏ IP)
+            self._ip_impresora[var_key] = ip
+            btn_leer = ttk.Button(
+                f, text='🖨 Leer auto',
+                command=lambda k=var_key: self._leer_contador_snmp(k, self._ip_impresora.get(k, '')))
+            btn_leer.grid(row=row, column=2, sticky='w', padx=(10, 0))
+            if not ip:
+                btn_leer.state(['disabled'])
+            fila_ip = ttk.Frame(f)
+            fila_ip.grid(row=row, column=3, sticky='w', padx=(4, 0))
+            lbl_ip = ttk.Label(fila_ip, text=f'({ip})' if ip else '(sin IP)',
+                               foreground='gray', font=('Segoe UI', 7))
+            lbl_ip.pack(side='left')
+            ttk.Button(fila_ip, text='✏ IP', width=5,
+                       command=lambda k=var_key, l=lbl_ip, b=btn_leer:
+                           self._cambiar_ip_impresora(k, l, b)).pack(side='left', padx=(4, 0))
 
         # ── Gastos del turno (tabla múltiple) ────────────────────────────────
         fg = ttk.LabelFrame(f, text='Gastos del turno (efectivo tomado de caja)',
@@ -1002,6 +1037,52 @@ class AppCierreCaja(tk.Tk):
     # Mapa: var_key → (hist_key, label)   (desde config.IMPRESORAS_CONTADOR)
     _SNMP_IMP_MAP = {imp['campo']: (imp['hist'], imp['nombre'])
                      for imp in IMPRESORAS_CONTADOR}
+
+    def _cambiar_ip_impresora(self, var_key: str, lbl_ip, btn_leer):
+        """Pide una IP nueva para la impresora y la guarda en config.py.
+        El nombre interno (campo/hist) no cambia: el historial se conserva."""
+        from tkinter import simpledialog
+        import ipaddress
+        imp = next((x for x in IMPRESORAS_CONTADOR if x['campo'] == var_key), None)
+        if imp is None:
+            return
+        actual = self._ip_impresora.get(var_key, '')
+        nueva = simpledialog.askstring(
+            'Cambiar IP',
+            f'IP nueva para {imp["nombre"]}:\n(actual: {actual or "sin IP"})',
+            initialvalue=actual, parent=self)
+        if nueva is None:
+            return
+        nueva = nueva.strip()
+        try:
+            ipaddress.IPv4Address(nueva)
+        except ValueError:
+            messagebox.showerror('IP no válida',
+                                 f'"{nueva}" no es una IP válida (ej. 192.168.1.120).',
+                                 parent=self)
+            return
+        if nueva == actual:
+            return
+        try:
+            import config_util
+            imp['ip'] = nueva
+            lista = [{k: x[k] for k in ('campo', 'hist', 'nombre', 'corto', 'ip',
+                                        'control_copias', 'campo_ayer')}
+                     for x in IMPRESORAS_CONTADOR]
+            config_util.fijar_valores({'IMPRESORAS_CONTADOR': lista},
+                                      os.path.join(_DIR, 'config.py'))
+        except Exception as e:
+            imp['ip'] = actual
+            messagebox.showerror('No se pudo guardar',
+                                 f'No se pudo guardar la IP en config.py:\n{e}', parent=self)
+            return
+        self._ip_impresora[var_key] = nueva
+        lbl_ip.config(text=f'({nueva})')
+        btn_leer.state(['!disabled'])
+        self._lbl_san_estado.config(
+            text=f'✅ IP de {imp["nombre"]} cambiada a {nueva} (guardada en config.py; '
+                 f'respaldo en config.py.bak). Prueba con "🖨 Leer auto".',
+            foreground='#005500')
 
     def _leer_contador_snmp(self, var_key: str, ip: str):
         """Consulta el contador de páginas de una impresora vía SNMP v2c.
@@ -1391,6 +1472,13 @@ class AppCierreCaja(tk.Tk):
                     for t in todos
                     if t.get('vendedor', '').strip()
                 ))
+                # Si el ticket trae "Caj: NOMBRE" (quien opera la caja), esos
+                # nombres van primero; los vendedores ("Vend:") después.
+                cajeros = sorted(set(
+                    (t.get('cajero') or '').strip().upper()
+                    for t in todos if (t.get('cajero') or '').strip()))
+                if cajeros:
+                    from_tickets = cajeros + [v for v in from_tickets if v not in cajeros]
                 # Solo empleados que aparecen hoy en el JRN (nunca config.py)
                 self.cajeras_jrn = from_tickets
 
@@ -1535,6 +1623,10 @@ class AppCierreCaja(tk.Tk):
             self._vars['tarjeta_san'].set(f'{tdc:,.2f}')
             self._vars['transferencia_san'].set(f'{tra:,.2f}')
             self._vars['depositos_realizar'].set(f'{dep:,.2f}')
+            self._tarjetas_desglose = dict(cz.get('tarjetas_desglose') or {})
+            self._lbl_tdc_desglose.config(text='   '.join(
+                f'{nombre_tarjeta(n)}: ${v:,.2f}'
+                for n, v in self._tarjetas_desglose.items()))
             # Auto-rellenar folios según turno
             self._rellenar_folios_por_turno(force=False)
             # Cargar referencia de contador según turno activo
@@ -2153,6 +2245,7 @@ class AppCierreCaja(tk.Tk):
             'efectivo_san':       ef,           # efectivo con ajustes aplicados
             'tarjeta_san':        tdc,          # tarjeta con ajuste inverso
             'transferencia_san':  tra,
+            'tarjetas_desglose':  dict(self._tarjetas_desglose),   # según corte Z
             'depositos_realizar': dep,
             'ajuste_efectivo':    ajuste,       # total ajuste (compat. legado)
             'ajustes_lista':      [{'descripcion': a['descripcion'], 'monto': a['monto']}
@@ -2500,6 +2593,8 @@ class AppCierreCaja(tk.Tk):
                     f"  Efectivo:      ${ef:,.2f}\n"
                     f"  Tarjeta:       ${tdc:,.2f}\n"
                 )
+                for _n, _v in (datos_este.get('tarjetas_desglose') or {}).items():
+                    msg += f"    {nombre_tarjeta(_n)}: ${_v:,.2f}\n"
                 if tra:
                     msg += f"  Transferencia: ${tra:,.2f}\n"
                 if total_pm:
@@ -2644,7 +2739,7 @@ class AppCierreCaja(tk.Tk):
             ok, err = imprimir_ticket(datos_ticket, NOMBRE_IMPRESORA_TICKETS)
             if not ok:
                 # Guardar como txt y mostrar advertencia
-                sufijo = 'manana' if turno == 'manana' else 'tarde'
+                sufijo = turno   # manana, manana2, tarde o unico
                 ruta_txt = os.path.join(RUTA_CIERRES,
                     f'ticket_{self.hoy.strftime("%Y%m%d")}_{sufijo}.txt')
                 os.makedirs(RUTA_CIERRES, exist_ok=True)

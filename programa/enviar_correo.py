@@ -122,6 +122,9 @@ def construir_cuerpo(datos_turno: dict, negocio: str) -> str:
         f'Efectivo   : ${ef:,.2f}',
         f'Tarjeta    : ${tdc:,.2f}',
     ]
+    for _n, _v in (datos_turno.get('tarjetas_desglose') or {}).items():
+        _t = str(_n).upper().replace('TARJETA', '').strip().title() or 'Tarjeta'
+        lineas.append(f'  {_t:<9}: ${_v:,.2f}')
     if gast:
         desc_txt = f'  ({gast_desc})' if gast_desc else ''
         lineas.append(f'Gastos     : ${gast:,.2f}{desc_txt}')

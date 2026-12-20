@@ -24,6 +24,20 @@ PATRON_AUTORIZACION = re.compile(
 # El POS imprime "EFECTIVO   $100.00" con signo $ antes del monto
 PATRON_EFECTIVO      = re.compile(r'\bEFECTIVO\s+\$?([\d,]+\.\d{2})')
 PATRON_TARJETA       = re.compile(r'\bTARJETA\s+\$?([\d,]+\.\d{2})')
+# Tarjeta con o sin tipo: "TARJETA $x", "TARJETA DEBITO $x", "TARJETA CREDITO $x"
+PATRON_TARJETA_TIPO  = re.compile(
+    r'^\s*(TARJETA(?:\s+(?:DEBITO|DÉBITO|CREDITO|CRÉDITO))?)\s+\$?([\d,]+\.\d{2})\s*$',
+    re.IGNORECASE | re.MULTILINE)
+# Cajero del ticket (algunos negocios imprimen "Caj: NOMBRE")
+PATRON_CAJERO        = re.compile(r'^\s*Caj:\s*(.+?)\s*$', re.MULTILINE)
+# Renglón de la sección INFORMACION DE FORMAS DE PAGO: NOMBRE  $declarado  $en_caja
+PATRON_Z_FORMA_PAGO  = re.compile(
+    r'^([A-ZÁÉÍÓÚÑ][A-ZÁÉÍÓÚÑ0-9 .]*?)\s+\$([\d,]+\.\d{2})\s+\$([\d,]+\.\d{2})\s*$',
+    re.MULTILINE)
+# Variante de DEPOSITOS A REALIZAR: "EN CAJA+RETIROS  $x" (incluye tarjetas)
+PATRON_Z_DEP_RETIROS = re.compile(
+    r'DEPOSITOS\s+A\s+REALIZAR\s*\*{0,3}\s*EN\s+CAJA\s*\+\s*RETIROS\s+\$([\d,]+\.\d{2})',
+    re.IGNORECASE)
 PATRON_TRANSFERENCIA = re.compile(r'\bTRANSFERENCIA\s+\$?([\d,]+\.\d{2})')
 PATRON_CAMBIO        = re.compile(r'\b(?:CAMBIO|C\s*A\s*M\s*B\s*I\s*O)\s+\$?([\d,]+\.\d{2})')
 
@@ -292,6 +306,37 @@ def parsear_corte_z(bloque, fuente, fecha_archivo):
     en_caja_transferencia = float(tra_m.group(1).replace(',', '')) if tra_m else None
     depositos_realizar    = float(dep_m.group(1).replace(',', '')) if dep_m else None
 
+    # Todas las formas de pago de la sección (cada negocio puede tener otras:
+    # TARJETA DEBITO, TARJETA CREDITO, CHEQUE, VALES...).  [(nombre, en_caja)]
+    formas_pago = []
+    i_fp = bloque.upper().find('INFORMACION DE FORMAS DE PAGO')
+    if i_fp >= 0:
+        seccion = bloque[i_fp:]
+        for corte in ('\n-', 'TOTAL ', 'DEPOSITOS'):
+            j = seccion.find(corte, 10)
+            if j > 0:
+                seccion = seccion[:j]
+        for m in PATRON_Z_FORMA_PAGO.finditer(seccion):
+            nombre = ' '.join(m.group(1).split()).upper()
+            if nombre in ('TOTAL', 'FALTANTE', 'SOBRANTE'):
+                continue
+            formas_pago.append((nombre, float(m.group(3).replace(',', ''))))
+    tarjetas = [(n, v) for n, v in formas_pago if n.startswith('TARJETA')]
+    if en_caja_tarjeta is None and tarjetas:
+        en_caja_tarjeta = round(sum(v for _, v in tarjetas), 2)
+    if en_caja_transferencia is None:
+        tr = [v for n, v in formas_pago if n.startswith('TRANSFER')]
+        if tr:
+            en_caja_transferencia = round(sum(tr), 2)
+
+    # "EN CAJA+RETIROS" incluye tarjetas y transferencias: se restan para
+    # dejar solo el efectivo bruto (efectivo en caja + retiros), como en Viva.
+    if depositos_realizar is None:
+        dr = PATRON_Z_DEP_RETIROS.search(bloque)
+        if dr:
+            no_efectivo = sum(v for n, v in formas_pago if n != 'EFECTIVO')
+            depositos_realizar = round(float(dr.group(1).replace(',', '')) - no_efectivo, 2)
+
     # El label definitivo se asigna en agrupar_cortes_z_por_dia (por posición en el día).
     label_corte = 'Corte Z'
 
@@ -310,6 +355,7 @@ def parsear_corte_z(bloque, fuente, fecha_archivo):
         'en_caja_efectivo':      en_caja_efectivo,
         'en_caja_tarjeta':       en_caja_tarjeta,
         'en_caja_transferencia': en_caja_transferencia,
+        'formas_pago':           formas_pago,
         'depositos_realizar':    depositos_realizar,
     }
 
@@ -355,8 +401,18 @@ def parsear_ticket(bloque, fuente, fecha_archivo):
     em = PATRON_EFECTIVO.search(bloque)
     efectivo = float(em.group(1).replace(',', '')) if em else 0.0
 
-    tam = PATRON_TARJETA.search(bloque)
-    tarjeta = float(tam.group(1).replace(',', '')) if tam else 0.0
+    tarjeta_tipos = {}
+    for tm_ in PATRON_TARJETA_TIPO.finditer(bloque):
+        nom = ' '.join(tm_.group(1).upper().replace('É', 'E').split())
+        tarjeta_tipos[nom] = tarjeta_tipos.get(nom, 0.0) + float(tm_.group(2).replace(',', ''))
+    if tarjeta_tipos:
+        tarjeta = round(sum(tarjeta_tipos.values()), 2)
+    else:
+        tam = PATRON_TARJETA.search(bloque)
+        tarjeta = float(tam.group(1).replace(',', '')) if tam else 0.0
+
+    cjm = PATRON_CAJERO.search(bloque)
+    cajero = cjm.group(1).strip() if cjm else None
 
     tram = PATRON_TRANSFERENCIA.search(bloque)
     transferencia = float(tram.group(1).replace(',', '')) if tram else 0.0
@@ -397,6 +453,8 @@ def parsear_ticket(bloque, fuente, fecha_archivo):
         'total': total,
         'efectivo': efectivo,
         'tarjeta': tarjeta,
+        'tarjeta_tipos': tarjeta_tipos,
+        'cajero': cajero,
         'transferencia': transferencia,
         'cambio': cambio,
         'efectivo_neto': efectivo_neto,

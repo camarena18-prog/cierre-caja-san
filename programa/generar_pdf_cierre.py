@@ -40,6 +40,21 @@ except Exception:
     _TITULO_PM = 'FACTURAS PM EN EFECTIVO (incluir en sobre depósito)'
     _PIE_PDF   = 'Generado: {fecha}  -  {negocio}'
 
+def _nombre_tarjeta(n: str) -> str:
+    t = str(n).upper().replace('TARJETA', '').strip()
+    return {'DEBITO': 'DÉBITO', 'CREDITO': 'CRÉDITO', '': 'TARJETA'}.get(t, t)
+
+
+def _tipos_tarjeta(turnos: list) -> list:
+    """Tipos de tarjeta presentes en los turnos, en orden de aparición."""
+    tipos = []
+    for t in turnos:
+        for n in (t.get('tarjetas_desglose') or {}):
+            if n not in tipos:
+                tipos.append(n)
+    return tipos
+
+
 DIAS_ES = {
     'Monday': 'LUNES', 'Tuesday': 'MARTES', 'Wednesday': 'MIÉRCOLES',
     'Thursday': 'JUEVES', 'Friday': 'VIERNES', 'Saturday': 'SÁBADO',
@@ -179,6 +194,11 @@ class CierrePDF(FPDF):
             ('GASTOS',                'gastos_str'),
             ('EFECTIVO EN CAJA',      'ingreso_str'),
             ('TARJETA',               'tarjeta_str'),
+        ]
+        # Desglose por tipo de tarjeta (solo si el corte Z lo separa)
+        for _n in _tipos_tarjeta(turnos):
+            FILAS.append((f'   - {_nombre_tarjeta(_n)}', 'tdc_tipo:' + _n))
+        FILAS += [
             ('TRANSFERENCIA',         'transferencia_str'),
             ('TOTAL VENTAS (EF+TC+TR)','total_ventas_str'),
             ('A SOBRE ENTRA',         'sobre_str'),
@@ -208,7 +228,11 @@ class CierrePDF(FPDF):
             # Dato(s)
             for i, t in enumerate(turnos):
                 xcol = x0 + col_etiq + i * col_dato
-                valor = t.get(clave, '')
+                if clave.startswith('tdc_tipo:'):
+                    _m = (t.get('tarjetas_desglose') or {}).get(clave[9:])
+                    valor = f'${_m:,.2f}' if _m is not None else '-'
+                else:
+                    valor = t.get(clave, '')
 
                 # Color especial para diferencias
                 color_val = NEGRO
@@ -264,7 +288,15 @@ class CierrePDF(FPDF):
         total_deposito = sum(_ef_neto(t) for t in turnos) + total_pm
 
         # Fila 1: total ventas + desglose
-        ventas_detalle = (f'Ef: ${total_ef:,.2f}   TC: ${total_tdc:,.2f}'
+        _tipos = _tipos_tarjeta(turnos)
+        if _tipos:
+            _txt_tdc = '   '.join(
+                f"{ {'DÉBITO': 'TD', 'CRÉDITO': 'TC'}.get(_nombre_tarjeta(n), _nombre_tarjeta(n)[:6])}: "
+                f"${sum((t.get('tarjetas_desglose') or {}).get(n, 0.0) for t in turnos):,.2f}"
+                for n in _tipos)
+        else:
+            _txt_tdc = f'TC: ${total_tdc:,.2f}'
+        ventas_detalle = (f'Ef: ${total_ef:,.2f}   {_txt_tdc}'
                          f'   TR: ${total_tra:,.2f}'
                          + (f'   PM: ${total_pm:,.2f}' if total_pm else ''))
         self._text_cell(x0 + 1, y_start + 1, 90, 6,
