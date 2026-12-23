@@ -119,6 +119,78 @@ def ruta_pdf(turno_clave: str, fecha: date) -> str:
     return os.path.join(RUTA_CIERRES,
                         f'CierreCaja_{fecha.strftime("%Y%m%d")}_{turno_clave}.pdf')
 
+def datos_ticket_para(turno: str, datos_este: dict, pm_raw: list, fecha_fmt: str) -> dict:
+    """Arma los datos del ticket de depósito/sobre de un turno.
+    (Misma fórmula que antes; se usa al imprimir, al guardar y al reimprimir.)"""
+    t_pm   = sum(p.get('total', 0) for p in pm_raw)
+
+    if turno == 'manana':
+        # Ticket del sobre de mañana: solo este turno
+        titulo = 'TICKET DE SOBRE - MANANA'
+    else:
+        # Tarde o único: ticket de depósito solo de este turno
+        # Cada corte es independiente; si mañana ya se depositó, su monto no aparece aquí
+        titulo = 'TICKET DE DEPOSITO'
+    turnos_ticket = [datos_este]
+
+    tdc  = sum(t.get('tarjeta_san', 0) for t in turnos_ticket)
+    tra  = sum(t.get('transferencia_san', 0) for t in turnos_ticket)
+
+    def _ef_neto_turno(t):
+        """Efectivo - gastos del turno, recalculado desde campos brutos.
+        Evita usar a_sobre_entra guardado (que con código viejo incluía PM)."""
+        ef_t  = t.get('efectivo_san', 0.0)
+        glst  = t.get('gastos_lista', [])
+        gast_t = (sum(g.get('monto', 0) for g in glst)
+                  if glst else t.get('gastos_monto', 0.0))
+        return ef_t - gast_t
+
+    # Total a depositar = (ef - gastos) por turno + PM efectivo
+    total_dep = sum(_ef_neto_turno(t) for t in turnos_ticket) + t_pm
+
+    datos_ticket = {
+        'negocio':           NOMBRE_NEGOCIO,
+        'titulo_ticket':     titulo,
+        'fecha':             fecha_fmt,
+        'cuenta_deposito':   BANCO_CUENTA_DEPOSITO,
+        'turnos': [
+            {
+                'empleada':      t.get('empleada', ''),
+                'turno_label':   t.get('turno_label', ''),
+                'a_sobre_entra': _ef_neto_turno(t),  # ef - gastos (sin PM)
+            }
+            for t in turnos_ticket
+        ],
+        'total_tarjeta':       tdc,
+        'total_transferencia': tra,
+        'facturas_pm':         pm_raw,
+        'total_pm_efectivo':   t_pm,
+        'total_deposito':      total_dep,
+        'elaboro':             datos_este.get('empleada', ''),
+    }
+    return datos_ticket
+
+
+def ruta_ticket_json(turno_clave: str, fecha: date) -> str:
+    os.makedirs(RUTA_CIERRES, exist_ok=True)
+    return os.path.join(RUTA_CIERRES,
+                        f'ticket_{fecha.strftime("%Y%m%d")}_{turno_clave}.json')
+
+
+def guardar_ticket_json(datos_ticket: dict, turno: str, fecha: date, impreso: bool):
+    """Guarda copia exacta del ticket. 'impresiones' lleva la hora de cada impresión
+    (se conservan las anteriores si el cierre se vuelve a generar)."""
+    ruta = ruta_ticket_json(turno, fecha)
+    previo = cargar_json(ruta) or {}
+    d = dict(datos_ticket)
+    d['turno'] = turno
+    d['impresiones'] = list(previo.get('impresiones', []))
+    if impreso:
+        d['impresiones'].append(datetime.now().strftime('%d/%m/%Y %H:%M'))
+    guardar_json(d, ruta)
+    return ruta
+
+
 # ── Cargar datos del JRN ──────────────────────────────────────────────────────
 
 def _desglose_tarjetas(formas_pago) -> dict:
@@ -278,6 +350,7 @@ class AppCierreCaja(tk.Tk):
         self._contador_ref      = {}
 
         self._construir_ui()
+        self.protocol('WM_DELETE_WINDOW', self._salir)   # la X también pregunta
         self._cargar_datos_automatico()
         # Revisar actualizaciones en segundo plano (no bloquea ni interrumpe)
         self.after(4000, lambda: threading.Thread(
@@ -1398,6 +1471,11 @@ class AppCierreCaja(tk.Tk):
         self._btn_ticket.pack(side='left', padx=4)
 
         ttk.Button(bframe,
+                   text='🖨  Reimprimir ticket guardado',
+                   command=self._accion_reimprimir_ticket
+        ).pack(side='left', padx=4)
+
+        ttk.Button(bframe,
                    text='📂  Abrir carpeta',
                    command=lambda: os.startfile(RUTA_CIERRES)
                        if sys.platform == 'win32' else None
@@ -1406,6 +1484,11 @@ class AppCierreCaja(tk.Tk):
         ttk.Button(bframe,
                    text='🔗  Crear acceso directo',
                    command=self._crear_acceso_directo
+        ).pack(side='left', padx=4)
+
+        ttk.Button(bframe,
+                   text='🚪  Salir',
+                   command=self._salir
         ).pack(side='left', padx=4)
 
     # ── Crear acceso directo en Escritorio ───────────────────────────────────
@@ -2563,6 +2646,16 @@ class AppCierreCaja(tk.Tk):
         datos_este['ruta_pdf'] = ruta_p
         guardar_json(datos_este, ruta_j)
 
+        # Copia exacta del ticket de este cierre (para reimprimirlo después,
+        # aunque se cierre el programa y se pierdan los gastos de la pantalla)
+        try:
+            _dt = datos_ticket_para(turno, datos_este, self._pm_para_ticket(turno),
+                                    self.hoy_str_fmt)
+            _dt['generado'] = datetime.now().strftime('%d/%m/%Y %H:%M')
+            guardar_ticket_json(_dt, turno, self.hoy, impreso=False)
+        except Exception as e:
+            errores.append(f'Copia del ticket: {e}')
+
         # ── Telegram ───────────────────────────────────────────
         if enviar_reporte and TELEGRAM_TOKEN and TELEGRAM_CHAT_ID:
             try:
@@ -2659,6 +2752,144 @@ class AppCierreCaja(tk.Tk):
 
     # ── Acción: imprimir ticket de depósito ───────────────────────────────────
 
+    # ── Salir (botón y X de la ventana) ──────────────────────────────────────
+
+    def _pendientes_al_salir(self) -> list:
+        nombres = {'manana': 'MAÑANA', 'manana2': 'MAÑANA 2', 'tarde': 'TARDE', 'unico': 'ÚNICO'}
+        pend = []
+        turno = self.turno_var.get()
+        # Se capturó algo en esta sesión (gastos, hora de salida o faltantes)
+        # y no se generó el cierre
+        capturado = (bool(self._gastos_lista)
+                     or self._vars.get('hora_salida', tk.StringVar()).get().strip()
+                     or self._faltantes_confirmados)
+        if capturado and not os.path.exists(ruta_json(turno, self.hoy)):
+            pend.append(f'No has generado el cierre del turno {nombres.get(turno, turno)} '
+                        f'(los gastos y datos capturados se perderán).')
+        # Cierres guardados de la fecha cuyo ticket no se ha impreso
+        for t in ('manana', 'manana2', 'tarde', 'unico'):
+            tj = cargar_json(ruta_ticket_json(t, self.hoy)) if \
+                os.path.exists(ruta_ticket_json(t, self.hoy)) else None
+            if tj is not None and not tj.get('impresiones'):
+                pend.append(f'El ticket del turno {nombres.get(t, t)} no se ha impreso.')
+        return pend
+
+    def _salir(self):
+        try:
+            pend = self._pendientes_al_salir()
+        except Exception:
+            pend = []
+        if pend:
+            if not messagebox.askyesno(
+                    'Antes de salir',
+                    'Falta lo siguiente:\n\n• ' + '\n• '.join(pend) +
+                    '\n\n¿Salir de todos modos?',
+                    icon='warning', default='no', parent=self):
+                return
+        self.destroy()
+
+    # ── Reimprimir ticket guardado ───────────────────────────────────────────
+
+    def _tickets_guardados(self) -> list:
+        """[(turno, datos_ticket, exacto)] de la fecha seleccionada.
+        exacto=False: se rearmó desde el JSON del cierre (cierres de antes de v2.2)."""
+        res = []
+        for t in ('manana', 'manana2', 'tarde', 'unico'):
+            rt = ruta_ticket_json(t, self.hoy)
+            if os.path.exists(rt):
+                res.append((t, cargar_json(rt), True))
+            elif os.path.exists(ruta_json(t, self.hoy)):
+                cj = cargar_json(ruta_json(t, self.hoy)) or {}
+                pm = [dict(p) for p in cj.get('pm_lista', []) if not p.get('_correccion_pago')]
+                res.append((t, datos_ticket_para(t, cj, pm, self.hoy_str_fmt), False))
+        return res
+
+    def _accion_reimprimir_ticket(self):
+        nombres = {'manana': 'MAÑANA', 'manana2': 'MAÑANA 2', 'tarde': 'TARDE', 'unico': 'ÚNICO'}
+        guardados = self._tickets_guardados()
+        if not guardados:
+            messagebox.showinfo('Reimprimir ticket',
+                                f'No hay cierres guardados del {self.hoy_str_fmt}.\n'
+                                'Para otro día, cambia la fecha arriba y presiona Cargar.',
+                                parent=self)
+            return
+        if len(guardados) == 1:
+            elegido = guardados[0]
+        else:
+            elegido = self._elegir_ticket(guardados, nombres)
+            if elegido is None:
+                return
+        turno, datos, exacto = elegido
+        datos = dict(datos)
+        impresiones = datos.get('impresiones', [])
+        aviso = '' if exacto else (
+            '\n\nEste cierre es de antes de la copia automática del ticket: se rearma '
+            'con los datos guardados del cierre (gastos incluidos).')
+        if not messagebox.askyesno(
+                'Reimprimir ticket',
+                f'Turno {nombres.get(turno, turno)} del {datos.get("fecha", self.hoy_str_fmt)}\n'
+                f'Elaboró: {datos.get("elaboro", "")}\n'
+                f'Total a depositar: ${datos.get("total_deposito", 0):,.2f}\n'
+                f'Impreso antes: {", ".join(impresiones) if impresiones else "nunca"}'
+                f'{aviso}\n\n¿Imprimir marcado como REIMPRESIÓN?',
+                parent=self):
+            return
+        datos['reimpresion'] = datetime.now().strftime('%d/%m/%Y %H:%M')
+        if not imprimir_ticket:
+            messagebox.showerror('Error', 'ticket_deposito.py no disponible.', parent=self)
+            return
+        ok, err = imprimir_ticket(datos, NOMBRE_IMPRESORA_TICKETS)
+        if exacto or ok:
+            try:
+                base = {k: v for k, v in datos.items() if k not in ('reimpresion', 'impresiones', 'turno')}
+                if not exacto:
+                    base['generado'] = base.get('generado') or ''
+                guardar_ticket_json(base, turno, self.hoy, impreso=ok)
+            except Exception:
+                pass
+        if ok:
+            messagebox.showinfo('Ticket reimpreso',
+                                f'Reimpresión enviada a: {NOMBRE_IMPRESORA_TICKETS}', parent=self)
+        else:
+            ruta_txt = os.path.join(RUTA_CIERRES,
+                f'ticket_{self.hoy.strftime("%Y%m%d")}_{turno}_reimpresion.txt')
+            guardar_ticket_txt(datos, ruta_txt)
+            messagebox.showwarning('Impresora no disponible',
+                                   f'No se pudo imprimir:\n{err}\n\n'
+                                   f'Se guardó como texto en:\n{ruta_txt}', parent=self)
+
+    def _elegir_ticket(self, guardados, nombres):
+        win = tk.Toplevel(self)
+        win.title('Reimprimir ticket')
+        win.transient(self)
+        win.grab_set()
+        ttk.Label(win, text=f'¿Qué ticket del {self.hoy_str_fmt}?',
+                  font=('Segoe UI', 10, 'bold')).pack(padx=16, pady=(12, 6))
+        resultado = {'v': None}
+
+        def elegir(g):
+            resultado['v'] = g
+            win.destroy()
+        for g in guardados:
+            t, d, _ = g
+            ttk.Button(win, width=42,
+                       text=f'{nombres.get(t, t)} — {d.get("elaboro", "")} — '
+                            f'${d.get("total_deposito", 0):,.2f}',
+                       command=lambda g=g: elegir(g)).pack(padx=16, pady=3)
+        ttk.Button(win, text='Cancelar', command=win.destroy).pack(pady=(6, 12))
+        self.wait_window(win)
+        return resultado['v']
+
+    def _pm_para_ticket(self, turno: str) -> list:
+        # Para tarde/único: todas las PM del día (el sobre de mañana ya se depositó
+        # por separado; las PM en efectivo se acumulan en el ticket de depósito del turno).
+        # Para mañana/mañana2: solo las PM de ese período.
+        if turno in ('tarde', 'unico'):
+            return [dict(p) for p in self._pm_cierre_completo()
+                    if not p.get('_correccion_pago')]
+        return [dict(p) for p in self._pm_lista_para_turno(turno)
+                if not p.get('_correccion_pago')]
+
     def _accion_imprimir_ticket(self):
         # Verificar que la cajera fue confirmada
         nombre_actual = self._vars.get('empleada', tk.StringVar()).get().strip()
@@ -2678,65 +2909,17 @@ class AppCierreCaja(tk.Tk):
         if datos_este is None:
             return
 
-        # Para tarde/único: todas las PM del día (el sobre de mañana ya se depositó
-        # por separado; las PM en efectivo se acumulan en el ticket de depósito del turno).
-        # Para mañana/mañana2: solo las PM de ese período.
-        if turno in ('tarde', 'unico'):
-            pm_raw = [dict(p) for p in self._pm_cierre_completo()
-                      if not p.get('_correccion_pago')]
-        else:
-            pm_raw = [dict(p) for p in self._pm_lista_para_turno(turno)
-                      if not p.get('_correccion_pago')]
-        t_pm   = sum(p.get('total', 0) for p in pm_raw)
-
-        if turno == 'manana':
-            # Ticket del sobre de mañana: solo este turno
-            titulo = 'TICKET DE SOBRE - MANANA'
-        else:
-            # Tarde o único: ticket de depósito solo de este turno
-            # Cada corte es independiente; si mañana ya se depositó, su monto no aparece aquí
-            titulo = 'TICKET DE DEPOSITO'
-        turnos_ticket = [datos_este]
-
-        tdc  = sum(t.get('tarjeta_san', 0) for t in turnos_ticket)
-        tra  = sum(t.get('transferencia_san', 0) for t in turnos_ticket)
-
-        def _ef_neto_turno(t):
-            """Efectivo - gastos del turno, recalculado desde campos brutos.
-            Evita usar a_sobre_entra guardado (que con código viejo incluía PM)."""
-            ef_t  = t.get('efectivo_san', 0.0)
-            glst  = t.get('gastos_lista', [])
-            gast_t = (sum(g.get('monto', 0) for g in glst)
-                      if glst else t.get('gastos_monto', 0.0))
-            return ef_t - gast_t
-
-        # Total a depositar = (ef - gastos) por turno + PM efectivo
-        total_dep = sum(_ef_neto_turno(t) for t in turnos_ticket) + t_pm
-
-        datos_ticket = {
-            'negocio':           NOMBRE_NEGOCIO,
-            'titulo_ticket':     titulo,
-            'fecha':             self.hoy_str_fmt,
-            'cuenta_deposito':   BANCO_CUENTA_DEPOSITO,
-            'turnos': [
-                {
-                    'empleada':      t.get('empleada', ''),
-                    'turno_label':   t.get('turno_label', ''),
-                    'a_sobre_entra': _ef_neto_turno(t),  # ef - gastos (sin PM)
-                }
-                for t in turnos_ticket
-            ],
-            'total_tarjeta':       tdc,
-            'total_transferencia': tra,
-            'facturas_pm':         pm_raw,
-            'total_pm_efectivo':   t_pm,
-            'total_deposito':      total_dep,
-            'elaboro':             datos_este.get('empleada', ''),
-        }
+        datos_ticket = datos_ticket_para(turno, datos_este, self._pm_para_ticket(turno),
+                                         self.hoy_str_fmt)
+        datos_ticket['generado'] = datetime.now().strftime('%d/%m/%Y %H:%M')
 
         # Intentar imprimir; si falla, guardar txt
         if imprimir_ticket:
             ok, err = imprimir_ticket(datos_ticket, NOMBRE_IMPRESORA_TICKETS)
+            try:
+                guardar_ticket_json(datos_ticket, turno, self.hoy, impreso=ok)
+            except Exception:
+                pass
             if not ok:
                 # Guardar como txt y mostrar advertencia
                 sufijo = turno   # manana, manana2, tarde o unico

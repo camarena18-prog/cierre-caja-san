@@ -60,7 +60,9 @@ def construir_ticket(datos: dict) -> bytes:
     total_pm    = datos.get('total_pm_efectivo', 0.0)
     total_dep   = datos.get('total_deposito', 0.0)
     elaboro     = datos.get('elaboro', '')
-    hora_gen    = datetime.now().strftime('%d/%m/%Y %H:%M')
+    # En una reimpresión se conserva la hora original y se marca el ticket
+    hora_gen    = datos.get('generado') or datetime.now().strftime('%d/%m/%Y %H:%M')
+    reimpresion = datos.get('reimpresion', '')
 
     t  = b''
     t += CENTER
@@ -68,6 +70,10 @@ def construir_ticket(datos: dict) -> bytes:
     t += enc(f'{negocio}\n')
     t += BOLD_OFF
     t += enc(f'{titulo}\n')
+    if reimpresion:
+        t += BOLD_ON
+        t += enc('*** REIMPRESION ***\n')
+        t += BOLD_OFF
     t += enc(_linea('='))
 
     # Fecha y elaboró
@@ -135,6 +141,8 @@ def construir_ticket(datos: dict) -> bytes:
     t += enc('Firma: ___________________________\n')
     t += enc('\n')
     t += enc(f'Generado: {hora_gen}\n')
+    if reimpresion:
+        t += enc(f'Reimpreso: {reimpresion}\n')
     t += enc('\n\n\n')
     t += CUT
 

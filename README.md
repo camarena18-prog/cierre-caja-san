@@ -33,6 +33,11 @@ Opciones: `INSTALAR.bat -Destino D:\Cierre` · `-SinConfigurar` · `-SinAccesoDi
 | `ACTUALIZAR.bat` | Buscar e instalar la versión nueva a mano |
 | `REVERTIR_ACTUALIZACION.bat` | Regresar a la versión anterior |
 | `REGENERAR_PDFS.bat` | Rehacer PDF de cierre desde los JSON |
+
+Dentro del programa: **🖨 Reimprimir ticket guardado** imprime de nuevo el ticket de
+depósito exactamente como se generó (con sus gastos), marcado como *REIMPRESIÓN*, aunque
+se haya cerrado el programa. Al salir (botón **🚪 Salir** o la X) avisa si falta generar
+el cierre o imprimir el ticket.
 | `config.py` | **Datos del negocio. No se sube a GitHub ni lo toca el actualizador.** |
 
 ## Telegram
